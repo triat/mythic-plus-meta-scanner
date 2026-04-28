@@ -20,6 +20,7 @@ import time
 import requests
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
 
 API_BASE        = "https://raider.io/api/v1/mythic-plus/runs"
 STATIC_DATA_URL = "https://raider.io/api/v1/mythic-plus/static-data"
@@ -80,6 +81,7 @@ def parse_args():
     d_region     = _env_str("RAIDERIO_REGION")
     d_workers    = _env_int("RAIDERIO_WORKERS", DEFAULT_WORKERS)
     d_access_key = _env_str("RAIDERIO_ACCESS_KEY")
+    d_max_age    = _env_int("RAIDERIO_MAX_AGE_DAYS", None)
 
     p = argparse.ArgumentParser(description="Scan Raider.IO M+ runs for popularity/compos.")
     p.add_argument("--season", default=d_season,
@@ -97,6 +99,10 @@ def parse_args():
                    help=f"Concurrent HTTP workers (default: $RAIDERIO_WORKERS or {DEFAULT_WORKERS})")
     p.add_argument("--access-key", default=d_access_key,
                    help="Raider.IO API access key (default: $RAIDERIO_ACCESS_KEY)")
+    p.add_argument("--max-age-days", type=int, default=d_max_age,
+                   help="Only include runs completed within the last N days "
+                        "(default: $RAIDERIO_MAX_AGE_DAYS, else no age filter). "
+                        "Useful to focus on runs after a balance patch.")
     return p.parse_args()
 
 
@@ -152,7 +158,7 @@ def _name_of(v, keys=("name",)):
 
 
 def iter_runs(payload):
-    """Yield (mythic_level, clear_time_ms, par_time_ms, roster, region_slug)."""
+    """Yield (mythic_level, clear_time_ms, par_time_ms, roster, region_slug, completed_at)."""
     if isinstance(payload, dict) and "rankings" in payload:
         runs = (row.get("run") or {} for row in payload.get("rankings") or [])
     elif isinstance(payload, dict) and "runs" in payload:
@@ -167,7 +173,21 @@ def iter_runs(payload):
         pt = run.get("keystone_time_ms") or run.get("par_time_ms")
         roster = run.get("roster") or []
         region = str(_name_of(run.get("region"), ("slug", "short_name", "name"))).lower()
-        yield ml, ct, pt, roster, region
+        completed_at = run.get("completed_at")
+        yield ml, ct, pt, roster, region, completed_at
+
+
+def parse_completed_at(s):
+    """Parse an ISO 8601 timestamp (e.g. '2026-02-10T11:25:59.000Z').
+
+    Returns a timezone-aware datetime, or None if parsing fails.
+    """
+    if not s:
+        return None
+    try:
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
 
 
 def is_timed(ct, pt):
@@ -345,19 +365,27 @@ def main():
             season = detect_latest_season(s, args.expansion_id, access_key) or FALLBACK_SEASON
         print(f"[INFO] Auto-detected latest season: {season}")
 
+    cutoff = None
+    if args.max_age_days is not None:
+        if args.max_age_days <= 0:
+            print(f"[WARN] --max-age-days must be positive; ignoring {args.max_age_days}.")
+        else:
+            cutoff = datetime.now(timezone.utc) - timedelta(days=args.max_age_days)
+
     page_params = build_page_params(season, pages, access_key)
     print(f"[INFO] season={season}  min_key={args.min_key}  pages={pages}  "
           f"region={region_filter or 'all'}  workers={args.workers}  "
+          f"max_age_days={args.max_age_days if cutoff else 'none'}  "
           f"authed={'yes' if access_key else 'no'}")
 
-    seen = ge = timed_ok = wrong_region = bad_time = 0
+    seen = ge = timed_ok = wrong_region = bad_time = too_old = 0
     counters = {r: Counter() for r in ROLES}
     unique_buckets = {r: defaultdict(set) for r in ROLES}
     comp_counts = Counter()
 
     for page, payload in fetch_pages(page_params, args.workers):
         page_items = 0
-        for ml, ct, pt, roster, region in iter_runs(payload):
+        for ml, ct, pt, roster, region, completed_at in iter_runs(payload):
             page_items += 1
             seen += 1
 
@@ -371,6 +399,11 @@ def main():
                 bad_time += 1
                 continue
             timed_ok += 1
+            if cutoff is not None:
+                dt = parse_completed_at(completed_at)
+                if dt is None or dt < cutoff:
+                    too_old += 1
+                    continue
 
             comp_key = process_roster(roster, counters, unique_buckets, BASIS_UNIQUE)
             if comp_key:
@@ -384,9 +417,11 @@ def main():
     print("Timed ok         :", timed_ok if TIMED_ONLY else "(not required)")
     print("Wrong region     :", wrong_region)
     print("Bad time disc.   :", bad_time)
+    print("Too old          :", too_old if cutoff else "(not required)")
 
     basis = "joueurs uniques" if BASIS_UNIQUE else "runs"
-    header = f"season={season}, basis={basis}, MIN_KEY={args.min_key}, REGION={region_filter or 'all'}"
+    age_tag = f", LAST_{args.max_age_days}_DAYS" if cutoff else ""
+    header = f"season={season}, basis={basis}, MIN_KEY={args.min_key}, REGION={region_filter or 'all'}{age_tag}"
     print_percent_table(f"HEALER popularity — {header}", counters["healer"])
     print_percent_table(f"TANK   popularity — {header}", counters["tank"])
     print_percent_table(f"DPS    popularity — {header}", counters["dps"])

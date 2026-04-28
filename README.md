@@ -107,6 +107,11 @@ python main.py --min-key 25
 python main.py --pages 20
 ```
 
+**Only runs from the last 7 days (e.g. after a balance patch):**
+```
+python main.py --max-age-days 7
+```
+
 **Combine options:**
 ```
 python main.py --region us --min-key 22 --pages 50
@@ -120,6 +125,7 @@ Full list of options:
 | `--min-key` | Minimum keystone level to include | `20` |
 | `--pages` | How many pages of runs to fetch | `100` (unauthed) / `1000` (with API key) |
 | `--region` | Filter by region: `eu`, `us`, `tw`, `kr`, `cn` | all regions |
+| `--max-age-days` | Only runs completed within the last N days | no age filter |
 | `--workers` | Number of parallel downloads | `8` |
 | `--access-key` | Your Raider.IO API key (optional) | none |
 | `--expansion-id` | Force a specific expansion ID | auto-detect |
